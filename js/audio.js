@@ -48,7 +48,7 @@ export function createAudio() {
     osc.stop(t + dur + 0.02);
   }
 
-  function noise(dur, gain) {
+  function noise(dur, gain, cutoff = 900) {
     if (!ctx || muted) return;
     const n = Math.floor(ctx.sampleRate * dur);
     const buf = ctx.createBuffer(1, n, ctx.sampleRate);
@@ -58,7 +58,7 @@ export function createAudio() {
     src.buffer = buf;
     const filter = ctx.createBiquadFilter();
     filter.type = "highpass";
-    filter.frequency.value = 900;
+    filter.frequency.value = cutoff;
     const g = ctx.createGain();
     g.gain.value = gain;
     src.connect(filter);
@@ -105,16 +105,19 @@ export function createAudio() {
       tone(880, 0.1, "sine", 0.04, 440);
     }
     else if (name === "squish") {
-      noise(0.12, 0.07);
-      tone(180, 0.08, "sine", 0.05, 90);
+      noise(0.16, 0.16, 460);
+      tone(168, 0.13, "triangle", 0.14, 52);
+      tone(530, 0.095, "sine", 0.06, 125);
     }
     else if (name === "squelch") {
       noise(0.22, 0.08);
       tone(140, 0.16, "sawtooth", 0.03, 70);
     }
-    else if (name === "coin") {
-      tone(880, 0.08, "square", 0.05);
-      tone(1320, 0.1, "square", 0.04);
+    else if (name === "coin" || name.startsWith("coin-")) {
+      const notes = [880, 988, 1109, 1319, 1480, 1760];
+      const note = notes[Number(name.slice(5)) - 1] || notes[0];
+      tone(note, 0.08, "square", 0.05);
+      tone(note * 1.5, 0.1, "square", 0.04);
     }
     else if (name === "bonk") tone(140, 0.08, "square", 0.05, 70);
     else if (name === "close") tone(520, 0.12, "square", 0.05, 780);

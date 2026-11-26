@@ -1,4 +1,4 @@
-import { jumpReach, lookAhead } from "./game.js";
+import { jumpReach, lookAhead } from "./game.js?v=pool-respawn";
 
 // A careful autoplayer used for the title-screen demo and for playtests.
 export function createBot() {
@@ -7,6 +7,11 @@ export function createBot() {
   return function bot(g, dt) {
     const p = g.player;
     const look = lookAhead(g);
+    if (g.state === "melt" || (g.phin && g.phin.phase !== "leap")) {
+      hold = 0;
+      prev = false;
+      return { jumpHeld: false, jumpPressed: false, sprint: false, brake: false, drop: false };
+    }
     if (!g.phin && g.helps > 0 && g.mode === "run") {
       const cooked = p.heat > 86;
       const caught = !p.inPit && look.lead < 46 && p.mercy <= 0;
@@ -48,7 +53,7 @@ export function createBot() {
     else if (look.lead < 210) sprint = true;
     else if (p.heat < 48 && !(look.pit && look.pit.dist < 160 && p.heat > 60)) sprint = true;
 
-    if (want) hold = Math.max(hold, p.inPit ? 0.22 : 0.4);
+    if (want && hold === 0 && !prev) hold = p.inPit ? 0.22 : 0.4;
     const jumpHeld = hold > 0;
     hold = Math.max(0, hold - dt);
     const jumpPressed = jumpHeld && !prev;

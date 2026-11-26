@@ -1,8 +1,8 @@
-import { createBot } from "./bot.js?v=walk";
-import { createAudio } from "./audio.js?v=walk";
-import { draw } from "./draw.js?v=block";
+import { createBot } from "./bot.js?v=pool-respawn";
+import { createAudio } from "./audio.js?v=crust";
+import { draw } from "./draw.js?v=ice-pools";
 import { fetchBoard, qualifies, submitScore } from "./board.js?v=walk";
-import { STEP, VIEW_H, VIEW_W, createGame, lookAhead, pullSfx, startRun, update } from "./game.js?v=walk";
+import { STEP, VIEW_H, VIEW_W, createGame, lookAhead, pullSfx, startRun, update } from "./game.js?v=pool-respawn";
 
 const canvas = document.getElementById("game");
 const ctx = canvas.getContext("2d");
@@ -28,14 +28,23 @@ const titleBoard = document.getElementById("titleBoard");
 const boardStatus = document.getElementById("boardStatus");
 
 const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-const touchUI = window.matchMedia("(pointer: coarse), (hover: none)").matches;
 const audio = createAudio();
-const keys = { jump: false, sprint: false, brake: false, drop: false };
+const keys = { sprint: false, brake: false, drop: false };
+const jumpKeys = ["Space", "ArrowUp", "KeyW"];
+const jumpSources = new Set();
 let jumpQueued = false;
+let jumpReleased = false;
 let helpQueued = false;
-let pointerJump = false;
 let canvasPointer = null;
-const held = { jump: false, sprint: false, brake: false, drop: false };
+const held = { sprint: false, brake: false, drop: false };
+
+function setJump(source, down) {
+  const wasHeld = jumpSources.size > 0;
+  if (down) jumpSources.add(source);
+  else jumpSources.delete(source);
+  if (!wasHeld && jumpSources.size) jumpQueued = true;
+  if (wasHeld && !jumpSources.size) jumpReleased = true;
+}
 
 let best = Number(localStorage.getItem("jimmy-bop-best") || 0);
 if (!Number.isFinite(best)) best = 0;
@@ -231,22 +240,24 @@ function holdButton(id, key, onPress) {
     try { el.setPointerCapture(e.pointerId); } catch { /* already captured or a synthetic tap */ }
     const first = ids.size === 0;
     ids.add(e.pointerId);
-    held[key] = true;
+    if (key === "jump") setJump("button", true);
+    else held[key] = true;
     if (first && onPress) onPress();
     audio.resume();
   };
   const release = (e) => {
     ids.delete(e.pointerId);
-    if (ids.size === 0) held[key] = false;
+    if (ids.size > 0) return;
+    if (key === "jump") setJump("button", false);
+    else held[key] = false;
   };
   el.addEventListener("pointerdown", press);
   el.addEventListener("pointerup", release);
   el.addEventListener("pointercancel", release);
+  el.addEventListener("lostpointercapture", release);
 }
 
-holdButton("btnJump", "jump", () => {
-  jumpQueued = true;
-});
+holdButton("btnJump", "jump");
 holdButton("btnSprint", "sprint");
 holdButton("btnBrake", "brake");
 holdButton("btnDrop", "drop");
@@ -255,7 +266,7 @@ holdButton("btnPhin", "phin", () => {
 });
 
 canvas.addEventListener("pointerdown", (e) => {
-  if (e.target !== canvas) return;
+  if (e.target !== canvas || e.button !== 0 || canvasPointer !== null) return;
   if (game.mode === "demo") {
     beginRun();
     return;
@@ -267,27 +278,27 @@ canvas.addEventListener("pointerdown", (e) => {
   }
   if (game.state === "pause") return;
   canvasPointer = e.pointerId;
-  pointerJump = true;
-  jumpQueued = true;
+  setJump("canvas", true);
 });
-window.addEventListener("pointerup", (e) => {
+function releaseCanvasJump(e) {
   if (e.pointerId === canvasPointer) {
-    pointerJump = false;
+    setJump("canvas", false);
     canvasPointer = null;
   }
-});
-window.addEventListener("pointercancel", () => {
-  pointerJump = false;
+}
+window.addEventListener("pointerup", releaseCanvasJump);
+window.addEventListener("pointercancel", releaseCanvasJump);
+window.addEventListener("blur", () => {
+  jumpSources.clear();
+  jumpQueued = false;
+  jumpReleased = true;
   canvasPointer = null;
 });
 
 window.addEventListener("keydown", (e) => {
   if (document.activeElement === initials) return;
   if (["Space", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
-  if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") {
-    if (!keys.jump) jumpQueued = true;
-    keys.jump = true;
-  }
+  if (jumpKeys.includes(e.code) && !e.repeat) setJump(e.code, true);
   if (e.code === "ArrowRight" || e.code === "KeyD") keys.sprint = true;
   if (e.code === "ArrowLeft" || e.code === "KeyA") keys.brake = true;
   if (e.code === "ArrowDown" || e.code === "KeyS") keys.drop = true;
@@ -309,7 +320,7 @@ window.addEventListener("keydown", (e) => {
   }
 });
 window.addEventListener("keyup", (e) => {
-  if (e.code === "Space" || e.code === "ArrowUp" || e.code === "KeyW") keys.jump = false;
+  if (jumpKeys.includes(e.code)) setJump(e.code, false);
   if (e.code === "ArrowRight" || e.code === "KeyD") keys.sprint = false;
   if (e.code === "ArrowLeft" || e.code === "KeyA") keys.brake = false;
   if (e.code === "ArrowDown" || e.code === "KeyS") keys.drop = false;
@@ -317,14 +328,16 @@ window.addEventListener("keyup", (e) => {
 
 function playerInput() {
   const input = {
-    jumpHeld: keys.jump || pointerJump || held.jump,
+    jumpHeld: jumpSources.size > 0,
     jumpPressed: jumpQueued,
+    jumpReleased,
     sprint: keys.sprint || held.sprint,
     brake: keys.brake || held.brake,
     drop: keys.drop || held.drop,
     help: helpQueued,
   };
   jumpQueued = false;
+  jumpReleased = false;
   helpQueued = false;
   return input;
 }
@@ -349,7 +362,7 @@ function frame(now) {
   saveBest();
   audio.sync(game, dt);
   audio.playList(pullSfx(game));
-  draw(ctx, game, { reduceMotion, touch: touchUI });
+  draw(ctx, game, { reduceMotion });
   syncUI();
   requestAnimationFrame(frame);
 }

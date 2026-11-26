@@ -8,8 +8,10 @@ export const PLAYER_W = 18;
 export const PLAYER_H = 26;
 export const GRAVITY = 1900;
 export const JUMP_V = -590;
-export const PIT_JUMP_V = -760;
-export const PIT_JUMP_VX = 300;
+const JUMP_RELEASE_FACTOR = 0.50;
+const SHORT_JUMP_FALL_GRAVITY = GRAVITY * 1.2;
+export const PIT_JUMP_V = -635;
+const PIT_EXIT_CROSSING_TIME = 0.55;
 export const MAX_FALL = 900;
 export const MELT_TIME = 1.28;
 export const STEP = 1 / 120;
@@ -104,8 +106,11 @@ function makePlayer(x, y) {
     lives: 3,
     mercy: 0.35,
     hopping: 0,
+    pitExit: null,
     coyote: 0.12,
     jumpBuf: 0,
+    jumpPhase: null,
+    fallPoolEnd: null,
     squash: 1,
     stretch: 1,
     bonk: 0,
@@ -161,11 +166,17 @@ function pushSegment(g, spec) {
     }
     addCoinArc(seg, x0, x1, 58, lift);
   }
+  if (spec.coinArc) {
+    const [from, to] = spec.coinArc;
+    addCoinArc(seg, seg.x + from, seg.x + to, 48, 46, 5);
+  }
   if (spec.slugs && spec.kind === "ground") {
     for (const slug of spec.slugs) {
       seg.slugs.push({
         x: seg.x + slug.at,
         vx: slug.vx || 18,
+        minX: seg.x + (slug.minAt ?? 12),
+        maxX: seg.x + (slug.maxAt ?? seg.w - 38),
         w: 26,
         h: 11,
         alive: true,
@@ -192,7 +203,7 @@ function pushSegment(g, spec) {
 }
 
 const INTRO = [
-  { kind: "ground", w: 380, coins: 5, obs: [{ k: "fence", w: 28, h: 16, at: 220 }] },
+  { kind: "ground", w: 380, coinArc: [218, 310], obs: [{ k: "fence", w: 28, h: 16, at: 258 }] },
   { kind: "ground", w: 360, obs: [{ k: "crate", w: 22, h: 22, at: 80 }] },
   { kind: "gap", w: 62, arc: true },
   { kind: "ground", w: 320, coins: 4, obs: [{ k: "mailbox", w: 14, h: 26, at: 170 }] },
@@ -212,6 +223,49 @@ const INTRO = [
   { kind: "ground", w: 340, coins: 3 },
 ];
 
+const LEVEL_FEATURES = [
+  null, // Snowfield has the hand-built opening above.
+  ["gap", "gap", "pit"],
+  ["pit", "slug", "slug", "pit"],
+  ["pit", "fence", "pillar", "pit"],
+  ["gap", "pit", "gap", "pit"],
+  ["ice", "ice"],
+  ["ice", "pillar", "gap", "ice"],
+  ["slug", "gap", "ice", "pillar", "ice"],
+];
+
+function addLevelStretch(g, features) {
+  const cruise = cruiseOf(pressureOf(g.genX));
+  const reach = jumpReach(cruise);
+  const runway = Math.ceil(jumpReach(cruiseOf(pressureOf(g.genX + 1400)) * 1.25)) + 24;
+  for (const feature of features) {
+    if (feature === "gap" || feature === "pit" || feature === "ice") {
+      // Give Jimmy a full landing and takeoff between features.
+      pushSegment(g, { kind: "ground", w: runway });
+      if (feature === "gap") {
+        pushSegment(g, { kind: "gap", w: Math.round(reach * 0.48), arc: true });
+      } else {
+        const w = feature === "ice" ? Math.max(100, Math.round(reach * 0.52)) : Math.round(reach * 0.78);
+        pushSegment(g, { kind: "pit", w });
+      }
+    } else if (feature === "slug") {
+      pushSegment(g, {
+        kind: "ground",
+        w: runway * 2 + 58,
+        slugs: [{ at: runway + 16, vx: -22, minAt: runway, maxAt: runway + 32 }],
+      });
+    } else {
+      const tall = feature === "pillar";
+      pushSegment(g, {
+        kind: "ground",
+        w: runway * 2 + 28,
+        coins: 1,
+        obs: [{ k: feature, at: runway, w: tall ? 18 : 28, h: tall ? 42 : 16 }],
+      });
+    }
+  }
+}
+
 function randomObs(rng, pressure) {
   const r = rng();
   if (r < 0.18) return { k: "fence", w: 28, h: 16 };
@@ -224,9 +278,8 @@ function randomObs(rng, pressure) {
   return { k: "pillar", w: 18, h: tall };
 }
 
-function addCoinArc(seg, x0, x1, base, lift) {
+function addCoinArc(seg, x0, x1, base, lift, count = clamp(Math.round((x1 - x0) / 34), 3, 6)) {
   if (x1 - x0 < 80) return;
-  const count = Math.max(3, Math.min(6, Math.round((x1 - x0) / 34)));
   for (let i = 0; i < count; i++) {
     const t = i / (count - 1);
     seg.coins.push({
@@ -254,14 +307,13 @@ function addProcedural(g) {
   const d = pressureOf(g.genX);
   const cruise = cruiseOf(d);
   const reach = jumpReach(cruise);
-  const sprintReach = jumpReach(cruise * 1.25);
   const sincePit = g.genX - g.lastPitX;
   const roll = g.rng();
   const pitEvery = cruise * 3.35;
   let kind = "ground";
   if (sincePit > pitEvery) kind = "pit";
   else if (sincePit > pitEvery * 0.55 && roll < 0.36) kind = "pit";
-  else if (roll < 0.22 + Math.min(d, 1.4) * 0.06) kind = "gap";
+  else if (roll > 0.78 - Math.min(d, 1.4) * 0.06) kind = "gap";
 
   if ((kind === "gap" || kind === "pit") && (g.lastKind === "gap" || g.lastKind === "pit")) {
     kind = "ground";
@@ -281,20 +333,21 @@ function addProcedural(g) {
   }
 
   let w = Math.round(280 + g.rng() * 180 + d * 70);
+  const runway = Math.ceil(jumpReach(cruiseOf(pressureOf(g.genX + w)) * 1.25)) + 24;
   let pad = 110;
   if (g.lastKind === "pit") {
     w = Math.max(w, 380);
-    pad = 270;
+    pad = Math.max(270, runway);
   } else if (g.lastKind === "gap") {
     w = Math.max(w, 280);
-    pad = 150;
+    pad = Math.max(150, runway);
   }
   const spec = { kind: "ground", w, obs: [] };
-  const endPad = Math.round(Math.max(180, sprintReach * 0.82));
+  const endPad = Math.max(180, runway);
   if (w > pad + endPad + 40 && g.rng() < 0.48 + Math.min(d, 2) * 0.22) {
     let cursor = pad;
     const limit = w - endPad;
-    const spacing = Math.round(Math.max(150, sprintReach * 0.7));
+    const spacing = runway;
     let guard = 0;
     while (cursor < limit - 30 && guard < 3) {
       guard += 1;
@@ -307,9 +360,15 @@ function addProcedural(g) {
   }
   if (!spec.obs.length) delete spec.obs;
   if (g.rng() < 0.42 && w > 240) {
-    const at = Math.round(80 + g.rng() * Math.max(40, w - 180));
-    const blocked = (spec.obs || []).some((o) => at > o.at - 30 && at < o.at + o.w + 30);
-    if (!blocked) spec.slugs = [{ at, vx: (g.rng() < 0.5 ? 1 : -1) * (14 + g.rng() * 12) }];
+    const position = g.rng();
+    const lastObstacle = spec.obs?.at(-1);
+    const minAt = Math.max(pad, lastObstacle ? lastObstacle.at + lastObstacle.w + runway : 0);
+    const maxAt = w - runway - 26;
+    if (maxAt - minAt >= 32) {
+      const at = Math.round(minAt + position * (maxAt - minAt));
+      const vx = (g.rng() < 0.5 ? 1 : -1) * (14 + g.rng() * 12);
+      spec.slugs = [{ at, vx, minAt, maxAt }];
+    }
   }
   if (g.rng() < 0.88) {
     spec.coins = 1;
@@ -324,7 +383,10 @@ export function generate(g, ahead = 1700) {
   while (g.genX < target && guard < 80) {
     guard += 1;
     if (g.introI < INTRO.length) pushSegment(g, INTRO[g.introI++]);
-    else addProcedural(g);
+    else if (g.nextStretch < LEVEL_FEATURES.length && g.genX >= 150 + g.nextStretch * LEVEL_METERS * 8) {
+      addLevelStretch(g, LEVEL_FEATURES[g.nextStretch]);
+      g.nextStretch += 1;
+    } else addProcedural(g);
   }
   const keep = Math.min(g.lavaX, g.player.x) - 900;
   while (g.segments.length > 8 && g.segments[0].x + g.segments[0].w < keep) {
@@ -343,6 +405,7 @@ export function createGame(seed = 7) {
     segments: [],
     genX: 0,
     introI: 0,
+    nextStretch: 1,
     lastPitX: -9999,
     lastKind: "ground",
     particles: [],
@@ -350,11 +413,11 @@ export function createGame(seed = 7) {
     toasts: [],
     sfx: [],
     coins: 0,
+    airCoins: 0,
     helps: 1,
     helpMarks: 0,
     helpNag: 0,
     phin: null,
-    hintedHelp: false,
     style: 0,
     runX: 150,
     meters: 0,
@@ -367,7 +430,6 @@ export function createGame(seed = 7) {
     meltReason: "",
     line: "",
     deathX: 0,
-    checkpoint: { x: 150, y: GROUND_Y },
     wasClose: false,
     spicy: false,
     banner: "",
@@ -387,9 +449,6 @@ export function createGame(seed = 7) {
     minLead: Infinity,
     closeCalls: 0,
     deathLog: [],
-    hintedHeat: false,
-    hintedOut: false,
-    hintedPit: false,
     meltBits: [],
   };
   generate(g);
@@ -421,8 +480,8 @@ export function segmentAt(g, x) {
 }
 
 export function pitAt(g, x) {
-  const s = segmentAt(g, x);
-  return s && s.kind === "pit" ? s : null;
+  // The player's feet can land inside a pond while their center is still over the lip.
+  return g.segments.find((s) => s.kind === "pit" && x > s.x - 4 && x < s.x + s.w + 4) ?? null;
 }
 
 function nearSegments(g, x) {
@@ -524,7 +583,16 @@ function resolveX(g, p) {
   }
 }
 
-function stepSlugs(g, dt, prevY) {
+function addStompCoins(g, p, target) {
+  // Lay the trail along the rebound at the player's current running pace.
+  for (const t of [0.16, 0.28, 0.4, 0.52]) {
+    const x = p.x + target * t + (p.vx - target) * (1 - Math.exp(-4.6 * t)) / 4.6;
+    const y = p.y - 14 + p.vy * t + 0.5 * GRAVITY * t * t;
+    segmentAt(g, x)?.coins.push({ x, y, got: false });
+  }
+}
+
+function stepSlugs(g, dt, prevY, jumpHeld, target) {
   const p = g.player;
   for (const s of g.segments) {
     if (!s.slugs || !s.slugs.length) continue;
@@ -532,13 +600,13 @@ function stepSlugs(g, dt, prevY) {
       const slug = s.slugs[i];
       if (!slug.alive) {
         slug.gone += dt;
-        if (slug.gone > 0.45) s.slugs.splice(i, 1);
+        if (slug.gone > 0.66) s.slugs.splice(i, 1);
         continue;
       }
       slug.t += dt;
       slug.x += slug.vx * dt;
-      const left = s.x + 12;
-      const right = s.x + s.w - 12 - slug.w;
+      const left = slug.minX ?? s.x + 12;
+      const right = slug.maxX ?? s.x + s.w - 12 - slug.w;
       if (slug.x < left) {
         slug.x = left;
         slug.vx = Math.abs(slug.vx);
@@ -566,15 +634,22 @@ function stepSlugs(g, dt, prevY) {
       const stomping = p.vy > 40 && prevY <= top + 3 && p.y >= top - 4;
       if (stomping) {
         slug.alive = false;
-        p.vy = -420;
+        p.vy = jumpHeld ? -700 : -360;
+        p.jumpPhase = null;
         p.y = Math.min(p.y, top - 1);
         p.onGround = false;
+        p.squash = 1.35;
+        p.stretch = 0.67;
+        g.shake = Math.max(g.shake, 3.6);
         g.coins += 1;
         g.style += 15;
         g.sfx.push("squish");
-        g.floaters.push({ text: "+1", x: slug.x + 8, y: top - 8, life: 0.7, max: 0.7 });
+        if (jumpHeld) {
+          addStompCoins(g, p, target);
+          g.sfx.push("boing");
+        }
+        g.floaters.push({ text: "+1", x: slug.x + slug.w + 9, y: top - 16, life: 0.7, max: 0.7 });
         refreshHelps(g);
-        burst(g, slug.x + 10, top, 7, "#7dce6a", 90);
         return;
       }
       if (p.y > top + 3 && p.y - PLAYER_H < GROUND_Y - 1) {
@@ -641,21 +716,22 @@ function toast(g, text, color = "#fff7e8") {
   if (g.toasts.length > 3) g.toasts.pop();
 }
 
-function isClear(g, x) {
+function canRespawnAt(g, x, runway = 0) {
   const s = segmentAt(g, x);
   if (!s || s.kind !== "ground") return false;
-  if (x < s.x + 18 || x > s.x + s.w - 42) return false;
+  if (x < s.x + 18 || x > s.x + s.w - Math.max(72, runway)) return false;
+  const ahead = Math.max(58, runway);
   for (const o of s.obs) {
-    if (x > o.x - 18 && x < o.x + o.w + 18) return false;
+    if (o.sink <= 0.4 && x > o.x - ahead && x < o.x + o.w + 18) return false;
   }
   for (const slug of s.slugs || []) {
-    if (slug.alive && x > slug.x - 16 && x < slug.x + slug.w + 16) return false;
+    if (slug.alive && x > slug.x - ahead && x < slug.x + slug.w + 18) return false;
   }
   return true;
 }
 
 function kill(g, reason) {
-  if (g.player.mercy > 0) return;
+  if (g.player.mercy > 0 && reason !== "fall") return;
   if (g.state !== "play" && g.state !== "title") return;
   const p = g.player;
   g.meltReason = reason;
@@ -680,19 +756,45 @@ function kill(g, reason) {
   toast(g, word, reason === "heat" ? "#ffd56a" : "#ffe08a");
 }
 
+function respawnX(g) {
+  const poolEnd = g.player.fallPoolEnd;
+  if (poolEnd !== null && (g.meltReason === "fall" || g.meltReason === "lava")) {
+    const runway = cruiseOf(difficultyOf(g.runX)) * 0.45;
+    for (let x = poolEnd + 18; x < g.genX; x += 4) {
+      if (canRespawnAt(g, x, runway)) return x;
+    }
+    for (let x = poolEnd + 18; x < g.genX; x += 4) {
+      if (canRespawnAt(g, x)) return x;
+    }
+  }
+  // A rescue or a long jump chain can leave the last landing far behind the
+  // camera, and the world can already have discarded that part of the course.
+  const from = Math.max(g.deathX - 16, g.segments[0].x + 18);
+  for (let x = from; x >= g.segments[0].x + 18; x -= 4) {
+    if (canRespawnAt(g, x)) return x;
+  }
+  for (let x = from + 4; x < g.genX; x += 4) {
+    if (canRespawnAt(g, x)) return x;
+  }
+  return from;
+}
+
 function respawn(g) {
   const p = g.player;
-  const cp = g.checkpoint;
-  p.x = cp.x;
-  p.y = cp.y;
-  p.vx = cruiseOf(difficultyOf(g.runX)) * 0.85;
+  p.x = respawnX(g);
+  p.y = GROUND_Y;
+  p.vx = cruiseOf(difficultyOf(g.runX)) * 0.55;
   p.vy = 0;
   p.onGround = true;
   p.inPit = false;
   p.heat = 22;
   p.mercy = 1.45;
   p.hopping = 0;
+  p.pitExit = null;
   p.jumpBuf = 0;
+  p.jumpPhase = null;
+  p.fallPoolEnd = null;
+  g.airCoins = 0;
   p.coyote = 0.12;
   p.pop = 0.02;
   p.squash = 1.35;
@@ -879,6 +981,8 @@ function tryRescue(g) {
   }
   const p = g.player;
   g.helps -= 1;
+  p.fallPoolEnd = null;
+  g.airCoins = 0;
   g.style += 25;
   g.phin = {
     phase: "drop",
@@ -982,15 +1086,12 @@ function stepRescue(g, dt) {
       p.onGround = true;
       p.inPit = true;
       p.hopping = 0;
+      p.pitExit = null;
       p.heat = Math.min(p.heat, 42);
       p.mercy = 0.45;
       g.lavaX = p.x - 188;
       g.pitVisits += 1;
       g.sfx.push("splash");
-      if (!g.hintedOut) {
-        g.hintedOut = true;
-        toast(g, "NOW JUMP OUT");
-      } else toast(g, "COOL OFF!");
       burst(g, p.x, p.y - 6, 8, "#d7f6ff", 90);
       r.phase = "leap";
       r.t = 0;
@@ -1020,10 +1121,6 @@ function stepPlay(g, dt, input) {
   g.time += dt;
   if (g.bannerT > 0) g.bannerT -= dt;
   g.helpNag = Math.max(0, g.helpNag - dt);
-  if (g.mode === "run" && !g.hintedHelp && g.time > 2.2 && !g.phin) {
-    g.hintedHelp = true;
-    toast(g, "F CALLS PHIN");
-  }
   if (input.help) tryRescue(g);
   if (g.phin && g.phin.phase !== "leap") {
     stepRescue(g, dt);
@@ -1056,23 +1153,30 @@ function stepPlay(g, dt, input) {
   if (input.jumpPressed) p.jumpBuf = 0.12;
   else p.jumpBuf = Math.max(0, p.jumpBuf - dt);
 
-  const canJump = p.onGround || p.coyote > 0;
-  if (p.jumpBuf > 0 && canJump) {
+  const jumping = p.jumpBuf > 0 && (p.onGround || p.coyote > 0);
+  if (jumping) {
+    p.jumpPhase = p.inPit ? null : "rising";
     if (p.inPit) {
       const pit = pitAt(g, p.x);
-      if (pit && pit.fill > 0.42) {
+      if (pit && !pit.clutch && p.x - g.lavaX < 72) {
+        pit.clutch = true;
         g.style += 50;
         g.pitEscapes += 1;
         g.sfx.push("clutch");
-        toast(g, "JUST IN TIME!");
+        g.floaters.push({ text: "+50", x: p.x, y: p.y - PLAYER_H - 10, life: 0.8, max: 0.8 });
       } else {
         g.sfx.push("boing");
       }
       p.x += 8;
       p.y -= 8;
       p.vy = PIT_JUMP_V;
-      p.vx = Math.max(PIT_JUMP_VX, cruise * 1.2);
-      p.hopping = 0.3;
+      if (pit) {
+        // Carry Jimmy past the far lip before the lower arc drops back to ground level.
+        const edge = pit.x + pit.w + 8;
+        p.pitExit = { edge, speed: (edge - p.x) / PIT_EXIT_CROSSING_TIME };
+      }
+      p.vx = Math.max(cruise, p.pitExit?.speed ?? 0);
+      p.hopping = 0.12;
       p.squash = 0.68;
       p.stretch = 1.38;
       burst(g, p.x, p.y, 10, "#e7fbff", 110);
@@ -1088,8 +1192,14 @@ function stepPlay(g, dt, input) {
     p.inPit = false;
     p.coyote = 0;
     p.jumpBuf = 0;
-  } else if (!input.jumpHeld && p.vy < -360 && p.hopping <= 0) {
-    p.vy = -360;
+  }
+  // Jump cut: take off immediately, then trim the remaining rise once on release.
+  if (p.jumpPhase === "rising" && (!input.jumpHeld || (!jumping && input.jumpReleased) || p.vy >= 0)) {
+    p.jumpPhase = null;
+    if (p.vy < 0) {
+      p.vy *= JUMP_RELEASE_FACTOR;
+      p.jumpPhase = "cut";
+    }
   }
 
   const sprinting = !!(input.sprint && !input.brake && !p.inPit);
@@ -1097,25 +1207,40 @@ function stepPlay(g, dt, input) {
   if (p.inPit && p.onGround) target = 0;
   else if (sprinting) target = cruise * 1.25;
   else if (input.brake && !p.inPit) target = cruise * 0.64;
+  if (p.pitExit) {
+    if (p.x >= p.pitExit.edge) p.pitExit = null;
+    else target = Math.max(target, p.pitExit.speed);
+  }
   const accel = p.inPit ? 14 : 4.6;
   p.vx += (target - p.vx) * Math.min(1, dt * accel);
 
   p.x += p.vx * dt;
   resolveX(g, p);
 
-  p.vy = Math.min(MAX_FALL, p.vy + GRAVITY * dt);
+  const gravity = p.jumpPhase === "cut" && p.vy >= 0 ? SHORT_JUMP_FALL_GRAVITY : GRAVITY;
+  p.vy = Math.min(MAX_FALL, p.vy + gravity * dt);
   if (input.drop && !p.onGround && p.vy > -20) p.vy = Math.min(MAX_FALL, p.vy + 2500 * dt);
 
   const prevY = p.y;
   p.y += p.vy * dt;
-  stepSlugs(g, dt, prevY);
+  stepSlugs(g, dt, prevY, input.jumpHeld, target);
   if (g.state === "melt") {
     stepDecor(g, dt);
     return;
   }
   const landed = tryLand(g, p, prevY);
+  if (landed) {
+    p.pitExit = null;
+    p.jumpPhase = null;
+    p.fallPoolEnd = null;
+  }
   if (!landed) {
     p.onGround = false;
+    // Keep the pool even if the fall carries Jimmy's center under the far bank.
+    if (p.y > GROUND_Y && p.fallPoolEnd === null) {
+      const underneath = segmentAt(g, p.x);
+      if (underneath?.kind === "gap") p.fallPoolEnd = underneath.x + underneath.w;
+    }
     if (!(p.inPit && p.y < GROUND_Y + PIT_DEPTH - 1)) p.inPit = false;
     if (p.vy >= 0) p.coyote = Math.max(0, p.coyote - dt);
   }
@@ -1148,17 +1273,11 @@ function stepPlay(g, dt, input) {
     if (s.kind === "pit") s.fill = clamp((g.lavaX - s.x) / s.w, 0, 1);
   }
 
-  if (p.inPit && !wasPit) {
-    g.pitVisits += 1;
-    if (g.mode === "run" && !g.hintedOut) {
-      g.hintedOut = true;
-      toast(g, "NOW JUMP OUT");
-    }
-  }
+  if (p.inPit && !wasPit) g.pitVisits += 1;
 
-  if (p.mercy <= 0 && (g.state === "play" || g.state === "title")) {
-    if (p.y > VIEW_H + 36) kill(g, "fall");
-    else if (p.x - PLAYER_W * 0.4 < g.lavaX) kill(g, "lava");
+  if (p.y > VIEW_H + 36) kill(g, "fall");
+  else if (p.mercy <= 0) {
+    if (p.x - PLAYER_W * 0.4 < g.lavaX) kill(g, "lava");
     else if (p.heat >= 100) kill(g, "heat");
   }
   if (g.state === "melt") {
@@ -1168,6 +1287,7 @@ function stepPlay(g, dt, input) {
 
   if (p.mercy <= 0) g.minLead = Math.min(g.minLead, lead);
 
+  if (p.onGround) g.airCoins = 0;
   for (const s of nearSegments(g, p.x)) {
     for (const c of s.coins) {
       if (c.got) continue;
@@ -1176,8 +1296,11 @@ function stepPlay(g, dt, input) {
       if (dx * dx + dy * dy < 24 * 24) {
         c.got = true;
         g.coins += 1;
-        g.sfx.push("coin");
-        g.floaters.push({ text: "+25", x: c.x, y: c.y, life: 0.7, max: 0.7 });
+        if (!p.onGround) g.airCoins += 1;
+        const bonus = Math.max(0, g.airCoins - 1) * 5;
+        g.style += bonus;
+        g.sfx.push(bonus > 0 ? `coin-${Math.min(g.airCoins, 6)}` : "coin");
+        g.floaters.push({ text: `+${25 + bonus}`, x: c.x, y: c.y, life: 0.7, max: 0.7 });
         refreshHelps(g);
       }
     }
@@ -1189,11 +1312,6 @@ function stepPlay(g, dt, input) {
         }
       }
     }
-  }
-
-  if (p.onGround && !p.inPit && p.mercy < 0.2 && isClear(g, p.x)) {
-    g.checkpoint.x = p.x;
-    g.checkpoint.y = p.y;
   }
 
   syncPlace(g);
@@ -1208,15 +1326,6 @@ function stepPlay(g, dt, input) {
   }
   g.wasClose = close;
   g.spicy = close;
-
-  if (g.mode === "run" && !g.hintedPit && p.x > 760 && !p.inPit) {
-    g.hintedPit = true;
-    toast(g, "DIVE IN TO COOL");
-  }
-  if (g.mode === "run" && !g.hintedHeat && p.heat > 78) {
-    g.hintedHeat = true;
-    toast(g, "FIND AN ICE HOLE");
-  }
 
   const wet = p.inPit ? 0 : clamp((p.heat - 36) / 48, 0, 1);
   if (wet > 0 && p.mercy <= 0) {
@@ -1356,8 +1465,7 @@ export function lookAhead(g) {
       }
     }
   }
-  const here = pitAt(g, p.x);
-  const pitHere = p.inPit ? here : null;
+  const pitHere = p.inPit ? pitAt(g, p.x) : null;
   return {
     gap,
     pit,
